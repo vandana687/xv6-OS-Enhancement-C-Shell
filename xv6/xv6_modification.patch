@@ -1,0 +1,477 @@
+diff --git a/Makefile b/Makefile
+index 2d5f9e4..54b5f6e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -73,6 +73,11 @@ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+ CFLAGS += -I.
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+ 
++ifeq ($(SCHEDULER),CFS)
++  EXTRAFLAGS += -DCFS
++endif
++
++
+ # Disable PIE when possible (for Ubuntu 16.10 toolchain)
+ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
+ CFLAGS += -fno-pie -no-pie
+@@ -142,6 +147,8 @@ UPROGS=\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
++	$U/_readcount\
++
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+@@ -190,3 +197,4 @@ check-qemu-version:
+ 		echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
+ 		exit 1; \
+ 	fi
++
+diff --git a/kernel/file.c b/kernel/file.c
+index 8912b7e..0998b1e 100644
+--- a/kernel/file.c
++++ b/kernel/file.c
+@@ -13,6 +13,8 @@
+ #include "stat.h"
+ #include "proc.h"
+ 
++uint64 readcount = 0;
++
+ struct devsw devsw[NDEV];
+ struct {
+   struct spinlock lock;
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9d6cf3f..8f6f755 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -6,6 +6,15 @@
+ #include "proc.h"
+ #include "defs.h"
+ 
++#ifdef FCFS
++
++void scheduler(void);
++#else
++
++void scheduler(void);
++#endif
++
++
+ struct cpu cpus[NCPU];
+ 
+ struct proc proc[NPROC];
+@@ -124,6 +133,11 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->ctime = ticks; 
++  
++p->nice = 0;
++p->weight = 1024;  
++p->vruntime = 0;
+ 
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+@@ -418,47 +432,224 @@ kwait(uint64 addr)
+ //  - swtch to start running that process.
+ //  - eventually that process transfers control
+ //    via swtch back to the scheduler.
++
++// void
++// scheduler(void)
++// {
++//   struct cpu *c = mycpu();
++
++// #ifdef FCFS
++//   c->proc = 0;
++//   for(;;){
++//     intr_on();
++//     intr_off();
++
++//     struct proc *p, *first = 0;
++//     for(p = proc; p < &proc[NPROC]; p++) {
++//       acquire(&p->lock);
++//       if(p->state == RUNNABLE) {
++//         // Track earliest creation time process
++//         if(first == 0 || p->ctime < first->ctime) {
++//           if(first)
++//             release(&first->lock);
++//           first = p;
++//         } else {
++//           release(&p->lock);
++//         }
++//       } else {
++//         release(&p->lock);
++//       }
++//     }
++
++//     if(first) {
++//       first->state = RUNNING;
++//       c->proc = first;
++//       swtch(&c->context, &first->context);
++
++//       c->proc = 0;
++//       release(&first->lock);
++//     } else {
++//       asm volatile("wfi");
++//     }
++//   }
++// #else
++//   struct proc *best = 0;
++//   struct proc *p;
++//   int nrunnable;
++
++//   c->proc = 0;
++//   for (;;) {
++//     intr_on();
++//     intr_off();
++
++//     nrunnable = 0; // Reset count each iteration
++
++//     for (p = proc; p < &proc[NPROC]; p++) {
++//       acquire(&p->lock);
++//       if (p->state == RUNNABLE)
++//         nrunnable++;
++//       release(&p->lock);
++//     }
++
++//     if (nrunnable == 0) {
++//       asm volatile("wfi");
++//       continue;
++//     }
++
++//     int timeslice = 48 / nrunnable;
++//     if (timeslice < 3)
++//       timeslice = 3;
++
++//     best = 0;
++//     for (p = proc; p < &proc[NPROC]; p++) {
++//       acquire(&p->lock);
++//       if (p->state == RUNNABLE) {
++//         if (best == 0 || p->vruntime < best->vruntime) {
++//           if (best)
++//             release(&best->lock);
++//           best = p;
++//         } else {
++//           release(&p->lock);
++//         }
++//       } else {
++//         release(&p->lock);
++//       }
++//     }
++
++//     if (best) {
++//       best->state = RUNNING;
++//       c->proc = best;
++
++//       printf("[Scheduler Tick]\n");
++//       for (p = proc; p < &proc[NPROC]; p++) {
++//         acquire(&p->lock);
++//         if (p->state == RUNNABLE)
++//           printf("PID: %d | vRuntime: %lu\n", p->pid, p->vruntime);
++//         release(&p->lock);
++//       }
++//       printf("--> Scheduling PID %d\n", best->pid);
++
++//       swtch(&c->context, &best->context);
++//       c->proc = 0;
++//       release(&best->lock);
++//     } else {
++//       asm volatile("wfi");
++//     }
++//   }
++// #endif
++
++// }
++
++/////////////////////////////////////////////////////////////////
++// Fixed scheduler function - replace the existing scheduler() function with this:
++
+ void
+ scheduler(void)
+ {
+-  struct proc *p;
+   struct cpu *c = mycpu();
+ 
++#ifdef FCFS
+   c->proc = 0;
+   for(;;){
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting. Then turn them back off
+-    // to avoid a possible race between an interrupt
+-    // and wfi.
+     intr_on();
+     intr_off();
+ 
+-    int found = 0;
++    struct proc *p, *first = 0;
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+       if(p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+-        c->proc = 0;
+-        found = 1;
++        // Track earliest creation time process
++        if(first == 0 || p->ctime < first->ctime) {
++          if(first)
++            release(&first->lock);
++          first = p;
++        } else {
++          release(&p->lock);
++        }
++      } else {
++        release(&p->lock);
++      }
++    }
++
++    if(first) {
++      first->state = RUNNING;
++      c->proc = first;
++      swtch(&c->context, &first->context);
++
++      c->proc = 0;
++      release(&first->lock);
++    } else {
++      asm volatile("wfi");
++    }
++  }
++#else
++  struct proc *best = 0;
++  struct proc *p;
++  int nrunnable;
++
++  c->proc = 0;
++  for (;;) {
++    intr_on();
++    intr_off();
++
++    nrunnable = 0; // Reset count each iteration
++    best = 0;      // Reset best process each iteration
++
++    // Single pass to count runnable processes and find the best one
++    for (p = proc; p < &proc[NPROC]; p++) {
++      acquire(&p->lock);
++      if (p->state == RUNNABLE) {
++        nrunnable++;
++        if (best == 0 || p->vruntime < best->vruntime) {
++          if (best)
++            release(&best->lock);
++          best = p;
++          // Don't release best->lock here, keep it held
++        } else {
++          release(&p->lock);
++        }
++      } else {
++        release(&p->lock);
+       }
+-      release(&p->lock);
+     }
+-    if(found == 0) {
+-      // nothing to run; stop running on this core until an interrupt.
++
++    if (nrunnable == 0) {
++      asm volatile("wfi");
++      continue;
++    }
++
++    int timeslice = 48 / nrunnable;
++    if (timeslice < 3)
++      timeslice = 3;
++
++    if (best) {
++      best->state = RUNNING;
++      c->proc = best;
++
++      // Optional: Print scheduler debug info (remove if too verbose)
++      /*
++      printf("[Scheduler Tick]\n");
++      struct proc *debug_p;
++      for (debug_p = proc; debug_p < &proc[NPROC]; debug_p++) {
++        acquire(&debug_p->lock);
++        if (debug_p->state == RUNNABLE && debug_p != best)
++          printf("PID: %d | vRuntime: %lu\n", debug_p->pid, debug_p->vruntime);
++        release(&debug_p->lock);
++      }
++      printf("--> Scheduling PID %d\n", best->pid);
++      */
++
++      swtch(&c->context, &best->context);
++      c->proc = 0;
++      release(&best->lock);
++    } else {
+       asm volatile("wfi");
+     }
+   }
++#endif
+ }
+ 
++
+ // Switch to scheduler.  Must hold only p->lock
+ // and have changed proc->state. Saves and restores
+ // intena because intena is a property of this
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..e62f2b7 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -91,6 +91,11 @@ struct proc {
+   int killed;                  // If non-zero, have been killed
+   int xstate;                  // Exit status to be returned to parent's wait
+   int pid;                     // Process ID
++  uint64 ctime; 
++
++  int nice;
++  uint64 weight;
++  uint64 vruntime;
+ 
+   // wait_lock must be held when using this:
+   struct proc *parent;         // Parent process
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 076d965..8a77b0f 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,7 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_getreadcount(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +127,8 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_getreadcount] sys_getreadcount,
++
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 3dd926d..3615639 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,4 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_getreadcount 24 
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index d8234ce..0e28a12 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -76,7 +76,11 @@ sys_read(void)
+   argint(2, &n);
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+-  return fileread(f, p, n);
++   n = fileread(f, p, n);
++  extern uint64 readcount;
++  readcount += n;
++  return n;
++  // return fileread(f, p, n);
+ }
+ 
+ uint64
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3044d00..0594229 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -7,6 +7,14 @@
+ #include "proc.h"
+ #include "vm.h"
+ 
++
++uint64
++sys_getreadcount(void)
++{
++    extern uint64 readcount;
++    return readcount;
++}
++
+ uint64
+ sys_exit(void)
+ {
+diff --git a/kernel/trap.c b/kernel/trap.c
+index a41cd69..f69a560 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -170,6 +170,14 @@ clockintr()
+     wakeup(&ticks);
+     release(&tickslock);
+   }
++#ifdef CFS
++struct proc *p = myproc();
++if(p && p->state == RUNNING){
++  acquire(&p->lock);
++  p->vruntime += (1024 / p->weight);  // Simple integer scaling
++  release(&p->lock);
++}
++#endif
+ 
+   // ask for the next timer interrupt. this also clears
+   // the interrupt request. 1000000 is about a tenth
+diff --git a/user/readcount.c b/user/readcount.c
+new file mode 100644
+index 0000000..4085ddc
+--- /dev/null
++++ b/user/readcount.c
+@@ -0,0 +1,20 @@
++#include "user.h"
++
++int main(int argc, char *argv[]) {
++    int initial = getreadcount();
++    printf("Initial readcount: %d\n", initial);
++
++    int fd = open("README", 0); 
++    char buf[100];
++    int n = read(fd, (void*)buf, 100);
++    (void)n;
++    close(fd);
++
++    int after = getreadcount();
++    printf("After reading 100 bytes: %d\n", after);
++    if(after - initial == 100)
++        printf("Test Passed!\n");
++    else
++        printf("Test Failed!\n");
++    exit(0);
++}
+diff --git a/user/user.h b/user/user.h
+index ac84de9..3a56209 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -1,4 +1,5 @@
+ #define SBRK_ERROR ((char *)-1)
++typedef unsigned int uint;
+ 
+ struct stat;
+ 
+@@ -24,6 +25,8 @@ int getpid(void);
+ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
++int getreadcount(void);
++
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index c5d4c3a..25f3457 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -42,3 +42,5 @@ entry("getpid");
+ entry("sbrk");
+ entry("pause");
+ entry("uptime");
++entry("getreadcount");
++
